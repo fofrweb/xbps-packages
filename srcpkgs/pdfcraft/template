@@ -1,0 +1,107 @@
+# Template file for 'pdfcraft'
+pkgname=pdfcraft
+version=0.22.0
+revision=1
+# Interface translations: craft-i18n at the commit in upstream's craft-i18n.rev
+_i18n_commit=866aff71dd63d8369eb100b9c432b5af1400c22a
+archs="x86_64* aarch64*" # aws-lc
+build_style=cargo
+make_build_args="-p pdfcraft -p pdfcraft-cli"
+# The UI tests (pdfcraft-ui-egui, pdfcraft) render snapshots through wgpu and need a GPU;
+# pdfcraft-web and pdfcraft-ocr-worker are wasm32 only. a_replaced_file_keeps_its_group chowns
+# to one of the builder's other groups, which xbps-src's user namespace maps to nobody (EINVAL)
+make_check_args="--workspace --exclude pdfcraft --exclude pdfcraft-ui-egui
+ --exclude pdfcraft-web --exclude pdfcraft-ocr-worker --exclude xtask
+ -- --skip staging::tests::a_replaced_file_keeps_its_group"
+hostmakedepends="pkg-config"
+# Windowing (X11/Wayland, xkbcommon) and the GPU (Vulkan, EGL/GL) are loaded at run time
+depends="libX11 libXcursor libXi libxkbcommon libxkbcommon-x11 wayland
+ vulkan-loader libglvnd hicolor-icon-theme"
+short_desc="PDF reader and editor built in pure Rust"
+maintainer="Filip Rojek <filip@filiprojek.cz>"
+# CC-BY-SA-4.0: the OCR models in /usr/share/pdfcraft/models
+license="(MIT OR Apache-2.0) AND CC-BY-SA-4.0"
+homepage="https://getartcraft.com/apps/pdfcraft"
+changelog="https://github.com/storytold/pdfcraft/releases"
+# The OCR models and their licence as upstream pins them in ATTRIBUTION.toml
+distfiles="https://github.com/storytold/pdfcraft/archive/refs/tags/v${version}.tar.gz
+ https://github.com/storytold/craft-i18n/archive/${_i18n_commit}.tar.gz>craft-i18n-${_i18n_commit}.tar.gz
+ https://ocrs-models.s3-accelerate.amazonaws.com/text-detection.onnx
+ https://ocrs-models.s3-accelerate.amazonaws.com/text-recognition.onnx
+ https://creativecommons.org/licenses/by-sa/4.0/legalcode.txt>CC-BY-SA-4.0.txt"
+checksum="e9165e846d61fdd2fcc5f53c587178750b791f4b0fa6d57212b7e0adab20be7f
+ a3b6455fcf158af6eaf8b78ff98ef4b5285ba4b9857d35daa05a1fdc65002ef0
+ a917b23dbd9524b465df7e922641b3ff2981623df4ded5a0234004ef2fee7cfe
+ 86c145c2edb96c8caed5b1ebb8f44d706408922211451c309c625157dd6061c5
+ 28a9529c7d0bb4dc51f4bf5c116a3d16ef247a052f7591466768ddf563fd1cf5"
+skip_extraction="craft-i18n-${_i18n_commit}.tar.gz text-detection.onnx
+ text-recognition.onnx CC-BY-SA-4.0.txt"
+
+post_extract() {
+	vsrcextract -C craft-i18n craft-i18n-${_i18n_commit}.tar.gz
+	vsrccopy text-detection.onnx text-recognition.onnx CC-BY-SA-4.0.txt ocr-models
+}
+
+# Set in the phases: wrksrc isn't known yet when the template is read
+_i18n_env() {
+	export CRAFT_I18N_DIR="${wrksrc}/craft-i18n"
+	# A missing or malformed catalog is a build error instead of an English-only interface
+	export CRAFT_I18N_REQUIRED=1
+}
+
+pre_build() {
+	_i18n_env
+}
+
+pre_check() {
+	_i18n_env
+}
+
+do_install() {
+	local _appid=ai.storyteller.pdfcraft _m _models=usr/share/pdfcraft/models
+
+	vbin target/${RUST_TARGET}/release/pdfcraft
+	vbin target/${RUST_TARGET}/release/pdfcraft-cli
+
+	vinstall packaging/linux/${_appid}.desktop 644 usr/share/applications
+	vinstall packaging/linux/${_appid}.mime.xml 644 usr/share/mime/packages ${_appid}.xml
+	sed -e "s/@VERSION@/${version}/g" \
+		-e "s/@DATE@/$(date -u -d @${SOURCE_DATE_EPOCH:-0} +%F)/g" \
+		packaging/linux/${_appid}.metainfo.xml.in > ${_appid}.metainfo.xml
+	vinstall ${_appid}.metainfo.xml 644 usr/share/metainfo
+
+	vmkdir usr/share/icons
+	vcopy assets/app-icon/hicolor usr/share/icons
+
+	# OCR models, where the app looks for them (<bin>/../share/pdfcraft/models), laid out
+	# like upstream's packages: each with its licence beside it, and ATTRIBUTION.txt
+	for _m in text-detection text-recognition; do
+		vinstall ocr-models/${_m}.onnx 644 ${_models}
+		ln -s ../../licenses/${pkgname}/CC-BY-SA-4.0 \
+			${DESTDIR}/${_models}/${_m}.onnx.LICENCE.txt
+	done
+	cat > ATTRIBUTION-models.txt <<-EOF
+	PdfCraft's text recognition (Scan & OCR) uses these models, unmodified.
+
+	text-detection.onnx
+	  Ocrs text detection model
+	  by Robert Knight (ocrs-models; trained on HierText, CC-BY-SA-4.0)
+	  from https://github.com/robertknight/ocrs
+	  licence: CC-BY-SA-4.0 (full text in text-detection.onnx.LICENCE.txt)
+
+	text-recognition.onnx
+	  Ocrs text recognition model
+	  by Robert Knight (ocrs-models; trained on HierText, CC-BY-SA-4.0)
+	  from https://github.com/robertknight/ocrs
+	  licence: CC-BY-SA-4.0 (full text in text-recognition.onnx.LICENCE.txt)
+	EOF
+	vinstall ATTRIBUTION-models.txt 644 ${_models} ATTRIBUTION.txt
+
+	vdoc README.md
+	vdoc ATTRIBUTION.md
+	vlicense LICENSE-MIT
+	vlicense NOTICE
+	vlicense ocr-models/CC-BY-SA-4.0.txt CC-BY-SA-4.0
+	# Third-party data compiled in (Adobe CMaps, the PDF backend's fonts, egui's fonts, ...)
+	vcopy "licenses/*" usr/share/licenses/${pkgname}
+}
