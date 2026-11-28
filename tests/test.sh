@@ -246,8 +246,9 @@ ok "publish: restricted package from binpkgs/nonfree/, signed, on the website"
 
 # Part 4: repo.sh release. The overlay gets an origin with master; a stub gh serves one CI
 # run per commit ($t/gh/run-<sha> holds its id; $t/gh/run-default "<id> <sha>" is the newest
-# successful run on master), downloads $t/gh/artifacts/<id>/ and fails attestation for files
-# listed in $t/gh/bad. Every gh call is logged.
+# successful run on master; $t/gh/runs lists them all, newest first, for pending), downloads
+# $t/gh/artifacts/<id>/, fails attestation for files listed in $t/gh/bad and reports a run's
+# artifacts expired when $t/gh/expired-<id> exists. Every gh call is logged.
 gitq init -q --bare "$t/origin.git"
 gitq -C "$o" remote add origin "$t/origin.git"
 gitq -C "$o" push -q origin HEAD:refs/heads/master
@@ -265,7 +266,8 @@ case "$1 $2" in
 			if [ "$1" = --commit ] && [ -f "$GH_STUB/run-$2" ]; then cat "$GH_STUB/run-$2"; fi
 			shift
 		done ;;
-	*) if [ -f "$GH_STUB/run-default" ]; then cat "$GH_STUB/run-default"; fi ;;
+	*" --limit 1 "*) if [ -f "$GH_STUB/run-default" ]; then cat "$GH_STUB/run-default"; fi ;;
+	*) if [ -f "$GH_STUB/runs" ]; then cat "$GH_STUB/runs"; fi ;;
 	esac ;;
 "run download")
 	id=$3
@@ -273,6 +275,9 @@ case "$1 $2" in
 	cp -R "$GH_STUB/artifacts/$id/." "$dir/" ;;
 "attestation verify")
 	! grep -qx "${3##*/}" "$GH_STUB/bad" ;;
+"api "*) # repos/<repo>/actions/runs/<id>/artifacts: the number of unexpired artifacts
+	id=${2%/artifacts}
+	if [ -f "$GH_STUB/expired-${id##*/}" ]; then echo 0; else echo 2; fi ;;
 *) echo "gh stub: unexpected: $*" >&2; exit 2 ;;
 esac
 EOF
@@ -346,6 +351,68 @@ done
 site_has "p['hello']['versions'] == {'$native': '1.2_1', 'aarch64': '1.2_1'}" ||
 	{ cat "$t/out" "$t/packages.json"; fail "site not updated by release"; }
 ok "release: verified CI build published, signed, site updated"
+
+# 18. pending: template versions on origin/master the repository lacks, from the indexes
+# alone. A push of several commits is built once, at its last one: the run is the oldest
+# successful one whose commit contains the change (43, not the newer 44). archs= limits the
+# arches (nobuild: aarch64 only); hello-data (noarch) is up to date
+printf 'pkgname=hello\nversion=1.3\nrevision=1\n' > "$o/srcpkgs/hello/template"
+mkdir -p "$o/srcpkgs/nobuild"
+printf 'pkgname=nobuild\nversion=1.0\nrevision=1\narchs="aarch64*" # comment\n' \
+	> "$o/srcpkgs/nobuild/template"
+gitq -C "$o" add srcpkgs/hello srcpkgs/nobuild
+gitq -C "$o" commit -q -m 'hello 1.3, nobuild'
+gitq -C "$o" commit -q --allow-empty -m 'next commit of the same push'
+pushed=$(git -C "$o" rev-parse HEAD)
+gitq -C "$o" commit -q --allow-empty -m 'a later push'
+newer=$(git -C "$o" rev-parse HEAD)
+gitq -C "$o" push -q origin HEAD:refs/heads/master
+printf '44 %s\n43 %s\n42 %s\n' "$newer" "$pushed" "$sha" > "$t/gh/runs"
+artifact 43 hello-1.3_1 "$native"
+artifact 43 hello-1.3_1 aarch64
+repo pending
+grep -q "^hello-1.3_1 *$native aarch64 *CI run 43 (commit $(printf %.7s "$pushed")), repository: 1.2_1" "$t/out" ||
+	{ cat "$t/out"; fail "pending: hello-1.3_1 from run 43 not listed"; }
+grep -q '^nobuild-1.0_1 *aarch64 *CI run 43' "$t/out" ||
+	{ cat "$t/out"; fail "pending: nobuild not listed for aarch64 only"; }
+if grep -q 'hello-data' "$t/out"; then cat "$t/out"; fail "pending lists hello-data, which is released"; fi
+ok "pending: unreleased versions with their CI run, archs= honoured"
+
+# 19. pending: a change no successful run contains yet; a run whose artifacts expired
+mkdir -p "$o/srcpkgs/later"
+printf 'pkgname=later\nversion=2\nrevision=1\n' > "$o/srcpkgs/later/template"
+gitq -C "$o" add srcpkgs/later
+gitq -C "$o" commit -q -m later
+later=$(git -C "$o" rev-parse HEAD)
+gitq -C "$o" push -q origin HEAD:refs/heads/master
+touch "$t/gh/expired-43"
+repo pending
+grep -q "^later-2_1 .*no successful CI build since $(printf %.7s "$later")" "$t/out" ||
+	{ cat "$t/out"; fail "pending: later without a CI build not shown"; }
+grep -q '^hello-1.3_1 .*artifacts of CI run 43 expired' "$t/out" ||
+	{ cat "$t/out"; fail "pending: expired artifacts not shown"; }
+rm "$t/gh/expired-43"
+ok "pending: no CI build since the change, expired artifacts"
+
+# 20. release --pending: from run 43 only this version of hello, verified against the run's
+# commit, signed and uploaded; nobuild (not in the run) and later (no run) skipped, no failure
+: > "$t/gh/log"
+repo release --pending
+have "hello-1.3_1.$native.xbps"
+have "hello-1.3_1.$native.xbps.sig2"
+have hello-1.3_1.aarch64.xbps.sig2
+lacks "hello-1.2_1.$native.xbps"
+grep -q 'skipping later-2_1: no successful CI build' "$t/out" || { cat "$t/out"; fail "later not reported"; }
+grep -q 'skipping nobuild-1.0_1.aarch64.xbps: not in CI run 43' "$t/out" ||
+	{ cat "$t/out"; fail "nobuild missing from the run not reported"; }
+[ "$(grep -c -- "attestation verify .*--source-digest $pushed" "$t/gh/log")" = 2 ] ||
+	{ cat "$t/gh/log"; fail "hello-1.3_1 not verified against run 43's commit"; }
+if grep -q 'run download 4[24]' "$t/gh/log"; then cat "$t/gh/log"; fail "downloaded a run nothing needed"; fi
+site_has "p['hello']['versions'] == {'$native': '1.3_1', 'aarch64': '1.3_1'}" ||
+	{ cat "$t/packages.json"; fail "site not updated by release --pending"; }
+repo pending
+if grep -q '^hello-' "$t/out"; then cat "$t/out"; fail "hello still pending after release --pending"; fi
+ok "release --pending: wanted files of each run verified and published, the rest skipped"
 
 # 17. ci/changed.sh: changed source packages between two commits (subpackage -> source,
 # files/ count, deleted packages skipped)

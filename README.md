@@ -70,6 +70,8 @@ Through GitHub (CI builds, you sign and publish):
 
 ```sh
 # pull request with srcpkgs/witr/template -> CI lints, tests, test-builds; merge it
+./repo.sh pending              # what master has that the repository doesn't, and its CI run
+./repo.sh release --pending    # all of that: verify, sign, upload once
 ./repo.sh release              # newest CI build on master: verify, sign, upload
 ./repo.sh release <commit>     # the CI build of a given commit on master
 ```
@@ -127,9 +129,14 @@ void-packages' own CI (`ci/setup.sh`). Templates are code, so:
   commit (which must be on `origin/master`), on a GitHub-hosted runner. It also refuses
   packages that `srcpkgs/` doesn't have and arches outside `ARCHS`. Then
   it stages, signs and uploads like `publish`.
-- CI builds only what a push changed. After several merges, release each commit
-  (`./repo.sh release <commit>`), or run `build.yml` by hand with the package list and
-  release that.
+- CI builds only what a push changed. `./repo.sh pending` compares the template versions on
+  `origin/master` with the repository index (it downloads no packages) and names, per
+  package, the oldest successful CI run whose commit contains its last change (a push of
+  several commits is built once, at its last commit). `./repo.sh release --pending` releases
+  all of them: from each run only those versions, for the arches still missing, verified like
+  `release`. Packages with no such run, or whose artifacts expired (30 days), are named and
+  skipped: run `build.yml` by hand with the package list and `release <that commit>`, or
+  build locally and `publish`.
 - **Already built locally?** Write `[skip ci]` (or `[ci skip]`, as in void-packages) in the
   pull request's description: Tests and Lint still run, the test build is skipped, and
   `build.yml` builds after the merge as usual. Never put it in a commit message: rebase merges

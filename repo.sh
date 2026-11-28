@@ -14,6 +14,9 @@
 #   release [<commit>]     the same with packages built by GitHub CI (build.yml) for a commit
 #                          on origin/master (default: the newest successful CI build there),
 #                          after verifying their build attestations
+#   release --pending      the same for everything pending lists, each from its CI run
+#   pending                list packages whose version on origin/master the repository lacks,
+#                          and the CI run that built them (reads indexes only, downloads none)
 #   remove <name>...       drop packages (binary package names) from the repository, upload
 #   pull                   refresh the local copy of the published repository
 #   list                   show what the repository holds, per arch
@@ -87,6 +90,39 @@ is_noarch() { grep -Eq '^archs=["'\'']?noarch' "$here/srcpkgs/$1/template"; }
 # (Void versions contain no '-', so the name is everything before the last one)
 file_name() { _b=${1##*/}; _v=${_b%.*.xbps}; printf '%s' "${_v%-*}"; }
 file_arch() { _b=${1##*/}; _b=${_b%.xbps}; printf '%s' "${_b##*.}"; }
+
+# Source packages as committed on origin/master (directories of srcpkgs/ with a template)
+master_pkgs() {
+	git -C "$here" ls-tree origin/master srcpkgs/ | while read -r mode _ _ path; do
+		if [ "$mode" = 040000 ] && git -C "$here" cat-file -e "origin/master:$path/template" 2>/dev/null; then
+			printf '%s\n' "${path#srcpkgs/}"
+		fi
+	done
+}
+
+# A variable of a template on origin/master, as written: the quoted value, or an unquoted one
+# up to a blank or comment (version, revision and archs are literals in these templates)
+master_var() {
+	git -C "$here" show "origin/master:srcpkgs/$1/template" | sed -n \
+		-e "s/^$2=\"\([^\"]*\)\".*/\1/p" -e "s/^$2='\([^']*\)'.*/\1/p" -e "s/^$2=\([^\"' #]*\).*/\1/p" |
+		head -n 1
+}
+
+# Whether a template's archs= value takes an arch: empty takes every arch, otherwise the arch
+# must match one of its globs (if any are positive) and none of the ~excluded ones
+arch_ok() (
+	set -f # the globs are patterns for the arch, not for files
+	[ -n "$1" ] || exit 0
+	pos='' in=''
+	# shellcheck disable=SC2086,SC2254 # split on purpose, unquoted to match as patterns
+	for p in $1; do
+		case $p in
+		'~'*) case $2 in ${p#'~'}) exit 1 ;; esac ;;
+		*) pos=1; case $2 in $p) in=1 ;; esac ;;
+		esac
+	done
+	[ -z "$pos" ] || [ -n "$in" ]
+)
 
 # Signing key: SIGNING_KEY_FILE, or a copy from pass on tmpfs, deleted on exit
 with_key() {
@@ -191,6 +227,14 @@ sync_repodata() {
 	rsync -rtO --checksum --delay-updates --include='*-repodata' --exclude='*' "$1" "$2"
 }
 
+# Only the indexes of the published repository: enough to see what it holds. Commands that
+# stage packages still run cmd_pull, which brings the rest of STAGING up to date
+pull_repodata() {
+	need_remote
+	mkdir -p "$STAGING"
+	sync_repodata "$REMOTE/" "$STAGING/" || die "could not read the repository index from $REMOTE"
+}
+
 # In an order that keeps the served repository consistent for clients: new packages and
 # signatures first (names are unique per version, so the quick check is safe), then the
 # indexes, then deleting what they no longer list.
@@ -293,33 +337,84 @@ index_sign_push() {
 	push
 }
 
-# Packages built by .github/workflows/build.yml for a commit on origin/master. Each file must
-# carry a GitHub build attestation from that workflow, for that commit, on master, made on a
-# GitHub-hosted runner; any failure aborts before anything is staged. Signing stays local.
-cmd_release() {
-	[ $# -le 1 ] || die "usage: release [<commit>]"
+short() { printf '%.7s' "$1"; }
+
+# Source packages on origin/master whose template version the repository index lacks for
+# some arch, one line each into $1:
+#   <src> <version_revision> <state> <run> <commit> <published> <arch>...
+# The run is the oldest successful build.yml run on master whose commit (on origin/master)
+# contains the last change to the package: a push of several commits is built once, at its
+# last one. state: ok, norun (no such run; commit is then the change), expired (its artifacts
+# are gone). published: the version the repository has, - if none. No artifact is downloaded.
+pending_list() {
+	out=$1
 	need_remote
 	git -C "$here" fetch -q origin master
-	if [ $# -eq 1 ]; then
-		sha=$(git -C "$here" rev-parse -q --verify "$1^{commit}") || die "unknown commit: $1"
-		run=$("$GH" run list -R "$GH_REPO" --workflow build.yml --commit "$sha" \
-			--status success --limit 1 --json databaseId --jq '.[0].databaseId')
-		[ -n "$run" ] || die "no successful build.yml run for $sha in $GH_REPO"
-	else
-		# CI builds only commits that change srcpkgs/, so not necessarily the tip
-		line=$("$GH" run list -R "$GH_REPO" --workflow build.yml --branch master \
-			--status success --limit 1 --json databaseId,headSha \
-			--jq '.[0] | "\(.databaseId) \(.headSha)"')
-		[ -n "$line" ] || die "no successful build.yml run on master in $GH_REPO"
-		run=${line%% *} sha=${line#* }
+	pull_repodata
+	: > "$out"
+	"$GH" run list -R "$GH_REPO" --workflow build.yml --branch master --status success \
+		--limit 100 --json databaseId,headSha --jq '.[] | "\(.databaseId) \(.headSha)"' > "$out.runs"
+	first=${ARCHS%% *}
+	for src in $(master_pkgs); do
+		ver=$(master_var "$src" version)_$(master_var "$src" revision)
+		takes=$(master_var "$src" archs)
+		case $ver$takes in *'$'*)
+			msg "skipping $src: version or archs on origin/master is not a literal"
+			continue ;;
+		esac
+		# shellcheck disable=SC2086 # ARCHS is a list
+		if [ "$takes" = noarch ]; then set -- noarch; else set -- $ARCHS; fi
+		todo='' have=-
+		for a; do
+			if [ "$a" = noarch ]; then q=$first; else q=$a; fi
+			if [ "$a" != noarch ] && ! arch_ok "$takes" "$a"; then continue; fi
+			got=$(XBPS_TARGET_ARCH=$q xbps-query -i --repository="$STAGING" -R -p pkgver "$src" 2>/dev/null || true)
+			[ "$got" != "$src-$ver" ] || continue
+			todo="$todo $a"
+			if [ -n "$got" ]; then have=${got#"$src"-}; fi
+		done
+		[ -n "$todo" ] || continue
+		# shellcheck disable=SC2046 # package names contain no whitespace
+		change=$(git -C "$here" log -1 --format=%H origin/master -- $(pkg_names "$src" | sed 's|^|srcpkgs/|'))
+		run=- commit=$change state=norun
+		while read -r id h; do # newest first: the last match is the oldest
+			if git -C "$here" merge-base --is-ancestor "$change" "$h" 2>/dev/null &&
+				git -C "$here" merge-base --is-ancestor "$h" origin/master 2>/dev/null; then
+				run=$id commit=$h state=ok
+			fi
+		done < "$out.runs"
+		if [ "$state" = ok ] && [ "$("$GH" api "repos/$GH_REPO/actions/runs/$run/artifacts" \
+			--jq '[.artifacts[] | select(.expired | not)] | length')" = 0 ]; then
+			state=expired
+		fi
+		printf '%s %s %s %s %s %s%s\n' "$src" "$ver" "$state" "$run" "$commit" "$have" "$todo" >> "$out"
+	done
+}
+
+cmd_pending() {
+	[ $# -eq 0 ] || die "usage: pending"
+	dldir=$(mktemp -d "${TMPDIR:-/tmp}/xbps-fofrweb-pending.XXXXXX")
+	pending_list "$dldir/pending"
+	if [ ! -s "$dldir/pending" ]; then
+		msg "nothing pending: the repository has every package of origin/master"
+		return 0
 	fi
-	git -C "$here" merge-base --is-ancestor "$sha" origin/master ||
-		die "$sha is not on origin/master: only merged commits are released"
-	dldir=$(mktemp -d "${TMPDIR:-/tmp}/xbps-fofrweb-release.XXXXXX")
-	msg "downloading packages of CI run $run (commit $sha)"
-	"$GH" run download "$run" -R "$GH_REPO" -D "$dldir/run"
-	find "$dldir/run" -type f -name '*.xbps' | sort > "$dldir/files"
-	[ -s "$dldir/files" ] || die "CI run $run has no packages"
+	msg "on origin/master, not in the repository:"
+	while read -r src ver state run commit have archs; do
+		case $state in
+		ok) why="CI run $run (commit $(short "$commit"))" ;;
+		expired) why="artifacts of CI run $run expired" ;;
+		*) why="no successful CI build since $(short "$commit")" ;;
+		esac
+		if [ "$have" != - ]; then why="$why, repository: $have"; fi
+		printf '%-26s %-16s %s\n' "$src-$ver" "$archs" "$why"
+	done < "$dldir/pending"
+}
+
+# Each package file named on stdin must be for an arch in ARCHS, of a package of srcpkgs/,
+# and carry a GitHub build attestation from build.yml for commit $1, on master, made on a
+# GitHub-hosted runner. Any failure aborts, before anything is staged.
+verify_files() {
 	while read -r f; do
 		name=$(file_name "$f")
 		case " $ARCHS noarch " in
@@ -330,11 +425,93 @@ cmd_release() {
 		[ -n "$src" ] || die "${f##*/}: $name is not a package of srcpkgs/"
 		"$GH" attestation verify "$f" -R "$GH_REPO" \
 			--signer-workflow "$GH_REPO/.github/workflows/build.yml" \
-			--source-ref refs/heads/master --source-digest "$sha" \
-			--deny-self-hosted-runners > /dev/null ||
-			die "attestation failed for ${f##*/}: not verified as built by build.yml from $sha on master"
+			--source-ref refs/heads/master --source-digest "$1" \
+			--deny-self-hosted-runners > /dev/null < /dev/null ||
+			die "attestation failed for ${f##*/}: not verified as built by build.yml from $1 on master"
 		msg "verified ${f##*/}"
-	done < "$dldir/files"
+	done
+}
+
+# Everything pending_list finds with a usable CI run. From each run only the wanted files are
+# taken: the package and its subpackages at the version on origin/master, for the pending
+# arches (a run may also hold older versions, or packages released since). One signing, one
+# upload. What can't be released is named and skipped.
+release_pending() {
+	dldir=$(mktemp -d "${TMPDIR:-/tmp}/xbps-fofrweb-release.XXXXXX")
+	pending_list "$dldir/pending"
+	if [ ! -s "$dldir/pending" ]; then
+		msg "nothing pending: the repository has every package of origin/master"
+		return 0
+	fi
+	: > "$dldir/wanted" # <run> <commit> <file> <1: the source package itself>
+	while read -r src ver state run commit _ archs; do
+		case $state in
+		norun) msg "skipping $src-$ver: no successful CI build since $(short "$commit")"; continue ;;
+		expired) msg "skipping $src-$ver: artifacts of CI run $run expired"; continue ;;
+		esac
+		for a in $archs; do
+			for name in $(pkg_names "$src"); do
+				main=0
+				if [ "$name" = "$src" ]; then main=1; fi
+				printf '%s %s %s %s\n' "$run" "$commit" "$name-$ver.$a.xbps" "$main" >> "$dldir/wanted"
+			done
+		done
+	done < "$dldir/pending"
+	[ -s "$dldir/wanted" ] || die "nothing to release: no pending package has a usable CI build"
+	: > "$dldir/files"
+	cut -d' ' -f1,2 "$dldir/wanted" | sort -u > "$dldir/runs"
+	while read -r run commit; do
+		msg "downloading packages of CI run $run (commit $commit)"
+		"$GH" run download "$run" -R "$GH_REPO" -D "$dldir/run-$run" < /dev/null
+		awk -v r="$run" '$1 == r { print $3, $4 }' "$dldir/wanted" | while read -r want main; do
+			f=$(find "$dldir/run-$run" -type f -name "$want" | head -n 1)
+			if [ -n "$f" ]; then
+				printf '%s\n' "$f"
+			elif [ "$main" = 1 ]; then
+				msg "skipping $want: not in CI run $run" >&2
+			fi
+		done > "$dldir/files-$run"
+		verify_files "$commit" < "$dldir/files-$run"
+		cat "$dldir/files-$run" >> "$dldir/files"
+	done < "$dldir/runs"
+	[ -s "$dldir/files" ] || die "nothing to release: the CI runs have none of the pending files"
+	with_key
+	cmd_pull
+	while read -r f; do stage "$f"; done < "$dldir/files"
+	index_sign_push
+}
+
+# Packages built by .github/workflows/build.yml for a commit on origin/master (verified like
+# verify_files says), or with --pending everything pending lists. Signing stays local.
+cmd_release() {
+	[ $# -le 1 ] || die "usage: release [<commit> | --pending]"
+	if [ "${1:-}" = --pending ]; then
+		release_pending
+		return 0
+	fi
+	need_remote
+	git -C "$here" fetch -q origin master
+	if [ $# -eq 1 ]; then
+		sha=$(git -C "$here" rev-parse -q --verify "$1^{commit}") || die "unknown commit: $1"
+		run=$("$GH" run list -R "$GH_REPO" --workflow build.yml --commit "$sha" \
+			--status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+		[ -n "$run" ] || die "no successful build.yml run for $sha in $GH_REPO"
+	else
+		# CI builds only commits that change srcpkgs/, so not necessarily the tip
+		line=$("$GH" run list -R "$GH_REPO" --workflow build.yml --branch master \
+			--status success --limit 1 --json databaseId,headSha \
+			--jq '.[0] // empty | "\(.databaseId) \(.headSha)"')
+		[ -n "$line" ] || die "no successful build.yml run on master in $GH_REPO"
+		run=${line%% *} sha=${line#* }
+	fi
+	git -C "$here" merge-base --is-ancestor "$sha" origin/master ||
+		die "$sha is not on origin/master: only merged commits are released"
+	dldir=$(mktemp -d "${TMPDIR:-/tmp}/xbps-fofrweb-release.XXXXXX")
+	msg "downloading packages of CI run $run (commit $sha)"
+	"$GH" run download "$run" -R "$GH_REPO" -D "$dldir/run"
+	find "$dldir/run" -type f -name '*.xbps' | sort > "$dldir/files"
+	[ -s "$dldir/files" ] || die "CI run $run has no packages"
+	verify_files "$sha" < "$dldir/files"
 	with_key
 	cmd_pull
 	while read -r f; do stage "$f"; done < "$dldir/files"
@@ -393,7 +570,7 @@ fi
 command=$1
 shift
 case $command in
-setup | update | import | build | publish | release | remove | pull | list | site | keygen | fingerprint)
+setup | update | import | build | publish | release | pending | remove | pull | list | site | keygen | fingerprint)
 	"cmd_$command" "$@" ;;
 *) die "unknown command: $command (run without arguments for help)" ;;
 esac
