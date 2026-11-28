@@ -109,7 +109,7 @@ Entirely local:
 
 | Workflow | When | What |
 |---|---|---|
-| `check.yml` | every pull request | shellcheck, `tests/test.sh`, `xlint` and a test build (x86_64, aarch64 cross) of the changed packages. Nothing is kept |
+| `check.yml` | every pull request | shellcheck, `tests/test.sh`, `xlint` and a test build (x86_64, aarch64 cross) of the changed packages, unless the PR description or title contains `[skip ci]` (own branches only). Nothing is kept |
 | `build.yml` | push to `master` changing `srcpkgs/`, or by hand with a package list | builds the changed packages from exactly that commit, attests their provenance, keeps them as artifacts for 30 days |
 | `update-check.yml` | Mondays, or by hand | `xbps-src update-check` per package; a pull request `update/<pkg>` with the new version and checksum, or an issue when `xgensum` fails |
 | `upstream-watch.yml` | Mondays, or by hand | one issue listing the packages here that void-packages now has (clients get those from the official repository) |
@@ -130,6 +130,14 @@ void-packages' own CI (`ci/setup.sh`). Templates are code, so:
 - CI builds only what a push changed. After several merges, release each commit
   (`./repo.sh release <commit>`), or run `build.yml` by hand with the package list and
   release that.
+- **Already built locally?** Write `[skip ci]` (or `[ci skip]`, as in void-packages) in the
+  pull request's description: Tests and Lint still run, the test build is skipped, and
+  `build.yml` builds after the merge as usual. Never put it in a commit message: rebase merges
+  carry the message to `master`, and GitHub then skips `build.yml` too. The description is
+  read when a run starts (opening the PR, each push), not when it is edited, so write the
+  marker when opening the PR, or cancel a running build with `gh run cancel <id>`. To build
+  after all, remove the marker and push again, or run `gh workflow run check.yml --ref <branch>`.
+  Pull requests from forks always build.
 
 Repository settings this relies on (GitHub, Settings → Actions → General):
 

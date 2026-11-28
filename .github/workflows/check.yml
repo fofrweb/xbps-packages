@@ -87,6 +87,17 @@ jobs:
 
   build:
     name: Build ${{ matrix.arch }}
+    # "[skip ci]" (or void-packages' "[ci skip]") in the description or title of a pull request
+    # from this repository skips the test build; Tests and Lint still run. For a package already
+    # built locally. Not in a commit message: rebase merges carry it to master, where GitHub
+    # would then skip build.yml as well. Pull requests from forks always build.
+    if: >-
+      ${{ github.event_name != 'pull_request'
+          || github.event.pull_request.head.repo.full_name != github.repository
+          || !(contains(github.event.pull_request.body, '[skip ci]')
+               || contains(github.event.pull_request.body, '[ci skip]')
+               || contains(github.event.pull_request.title, '[skip ci]')
+               || contains(github.event.pull_request.title, '[ci skip]')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
