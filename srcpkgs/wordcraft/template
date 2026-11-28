@@ -1,0 +1,77 @@
+# Template file for 'wordcraft'
+pkgname=wordcraft
+version=0.19.1
+revision=1
+# The commit tag v${version} points at, for About and --version (else "development build")
+_commit=5d658dc033f3139926839bffd6ae0eef558c210c
+# Interface translations: craft-i18n at the commit in upstream's craft-i18n.rev
+_i18n_commit=e56d26244bbac099bfd42e23fb12f78a4be418a7
+build_style=cargo
+make_build_args="-p wordcraft -p wordcraft-cli"
+# The UI tests (wordcraft-ui-egui, wordcraft) render snapshots through wgpu and need a GPU;
+# wordcraft-web is wasm32 only
+make_check_args="--workspace --exclude wordcraft --exclude wordcraft-ui-egui
+ --exclude wordcraft-web --exclude xtask"
+hostmakedepends="pkg-config"
+# Windowing (X11/Wayland, xkbcommon), the GPU (Vulkan, EGL/GL) and fontconfig (system fonts)
+# are loaded at run time
+depends="libX11 libXcursor libXi libxkbcommon libxkbcommon-x11 wayland
+ vulkan-loader libglvnd fontconfig hicolor-icon-theme"
+# wordcraft-engine's tests lay text out in the system fonts: with none in the masterdir,
+# page_down_and_up_*_in_the_continuous_views fail
+checkdepends="dejavu-fonts-ttf"
+short_desc="Word processor built in pure Rust"
+maintainer="Filip Rojek <filip@filiprojek.cz>"
+license="MIT OR Apache-2.0"
+homepage="https://getartcraft.com/apps/wordcraft"
+changelog="https://github.com/storytold/wordcraft/releases"
+distfiles="https://github.com/storytold/wordcraft/archive/refs/tags/v${version}.tar.gz
+ https://github.com/storytold/craft-i18n/archive/${_i18n_commit}.tar.gz>craft-i18n-${_i18n_commit}.tar.gz"
+checksum="0803595a9a6cf24f13891558c4b5f83232beb2c230d7a3174379b04fcef520bf
+ 5f02e8f1380ab5a6ced4b61c04509d9cccfcdfe5805edcb16b23992d90769814"
+skip_extraction="craft-i18n-${_i18n_commit}.tar.gz"
+
+export WORDCRAFT_BUILD_SHA="${_commit}"
+
+post_extract() {
+	vsrcextract -C craft-i18n craft-i18n-${_i18n_commit}.tar.gz
+}
+
+# Set in the phases: wrksrc isn't known yet when the template is read
+_i18n_env() {
+	export CRAFT_I18N_DIR="${wrksrc}/craft-i18n"
+	# A missing or malformed catalog is a build error instead of an English-only interface
+	export CRAFT_I18N_REQUIRED=1
+}
+
+pre_build() {
+	_i18n_env
+}
+
+pre_check() {
+	_i18n_env
+}
+
+do_install() {
+	local _appid=ai.storyteller.wordcraft
+
+	vbin target/${RUST_TARGET}/release/wordcraft
+	vbin target/${RUST_TARGET}/release/wordcraft-cli
+
+	vinstall packaging/linux/${_appid}.desktop 644 usr/share/applications
+	vinstall packaging/linux/${_appid}.mime.xml 644 usr/share/mime/packages ${_appid}.xml
+	sed -e "s/@VERSION@/${version}/g" \
+		-e "s/@DATE@/$(date -u -d @${SOURCE_DATE_EPOCH:-0} +%F)/g" \
+		packaging/linux/${_appid}.metainfo.xml.in > ${_appid}.metainfo.xml
+	vinstall ${_appid}.metainfo.xml 644 usr/share/metainfo
+
+	vmkdir usr/share/icons
+	vcopy assets/app-icon/hicolor usr/share/icons
+
+	vdoc README.md
+	vdoc ATTRIBUTION.md
+	vlicense LICENSE-MIT
+	vlicense NOTICE
+	# The interface and document fonts compiled in (Inter, JetBrains Mono, Source Sans/Serif)
+	vcopy "assets/fonts/OFL-*.txt" usr/share/licenses/${pkgname}
+}
