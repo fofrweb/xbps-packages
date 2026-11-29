@@ -1,6 +1,6 @@
 # Template file for 'gridcraft'
 pkgname=gridcraft
-version=0.19.1
+version=0.20.0
 revision=1
 # gridcraft-sandbox's seccomp filters (seccompiler) exist for x86_64 and aarch64 only
 archs="x86_64* aarch64*"
@@ -20,7 +20,7 @@ license="MIT OR Apache-2.0"
 homepage="https://getartcraft.com/apps/gridcraft"
 changelog="https://github.com/storytold/gridcraft/releases"
 distfiles="https://github.com/storytold/gridcraft/archive/refs/tags/v${version}.tar.gz"
-checksum=4adb7b981de97f31c61e5be67ac7b2bcd84e2559647b5c8c39561bbcce199c5e
+checksum=5c1c5799716c3bd0ce7f4962329e7a750a1810fc2f60d0ee662960203d9b2b1a
 
 do_install() {
 	local _appid=ai.storyteller.gridcraft
