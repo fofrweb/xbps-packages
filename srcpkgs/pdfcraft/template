@@ -1,6 +1,6 @@
 # Template file for 'pdfcraft'
 pkgname=pdfcraft
-version=0.22.0
+version=0.23.0
 revision=1
 # Interface translations: craft-i18n at the commit in upstream's craft-i18n.rev
 _i18n_commit=866aff71dd63d8369eb100b9c432b5af1400c22a
@@ -29,7 +29,7 @@ distfiles="https://github.com/storytold/pdfcraft/archive/refs/tags/v${version}.t
  https://ocrs-models.s3-accelerate.amazonaws.com/text-detection.onnx
  https://ocrs-models.s3-accelerate.amazonaws.com/text-recognition.onnx
  https://creativecommons.org/licenses/by-sa/4.0/legalcode.txt>CC-BY-SA-4.0.txt"
-checksum="e9165e846d61fdd2fcc5f53c587178750b791f4b0fa6d57212b7e0adab20be7f
+checksum="6dcdba0ca3772fb915d064d8614a32cb5a5a252c7b663b9596545f18e725f3a8
  a3b6455fcf158af6eaf8b78ff98ef4b5285ba4b9857d35daa05a1fdc65002ef0
  a917b23dbd9524b465df7e922641b3ff2981623df4ded5a0234004ef2fee7cfe
  86c145c2edb96c8caed5b1ebb8f44d706408922211451c309c625157dd6061c5
