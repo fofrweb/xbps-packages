@@ -1,6 +1,6 @@
 # Template file for 'netbird'
 pkgname=netbird
-version=0.83.2
+version=0.84.0
 revision=1
 build_style=go
 build_helper="qemu"
@@ -16,7 +16,7 @@ license="BSD-3-Clause, AGPL-3.0-only"
 homepage="https://netbird.io/"
 changelog="https://github.com/netbirdio/netbird/releases"
 distfiles="https://github.com/netbirdio/netbird/archive/refs/tags/v${version}.tar.gz"
-checksum=e6d4d36da04017919f98b3724e51e1fe9982d803495ada1cdbc718eb0394cc48
+checksum=ef580ded91491c5c040bdd6e7e89fe5e3fc6c7882be74c4f1e8a53dcd6c04bbf
 
 post_install() {
 	mv ${DESTDIR}/usr/bin/{client,netbird}
