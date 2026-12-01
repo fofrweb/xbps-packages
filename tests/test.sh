@@ -8,8 +8,8 @@
 # Part 3: the website, generated on publish/remove beside the repository directory.
 # Part 4: repo.sh release with a stub gh (CI run lookup, artifact download, attestation
 # verification) and ci/changed.sh on a git fixture.
-# Part 5: repo.sh bump against a local origin, with stub update-check, xgensum and gh (pull
-# requests).
+# Part 5: repo.sh bump and ci/update-check.sh against a local origin, with stub update-check,
+# xgensum and gh (pull requests, issues).
 # Needs xbps, xtools, git, openssl, ssh-keygen (openssh), rsync, python3 (3.14+). Touches neither pass, the server
 # nor GitHub.
 set -eu
@@ -285,8 +285,14 @@ case "$1 $2" in
 # Pull requests (Part 5): open ones are lines "<number> <branch> <title>" of $GH_STUB/prs, with
 # the description in $GH_STUB/body-<number>; created ones get 100, 101, ...
 "pr list")
+	head=''
+	while [ $# -gt 0 ]; do if [ "$1" = --head ]; then head=$2; fi; shift; done
 	touch "$GH_STUB/prs"
-	cat "$GH_STUB/prs" ;;
+	if [ -n "$head" ]; then # ci/update-check.sh: the number of open ones on that branch
+		awk -v h="$head" '$2 == h' "$GH_STUB/prs" | wc -l
+	else
+		cat "$GH_STUB/prs"
+	fi ;;
 "pr create")
 	n=$(cat "$GH_STUB/next-pr" 2>/dev/null || echo 100)
 	echo $((n + 1)) > "$GH_STUB/next-pr"
@@ -294,6 +300,7 @@ case "$1 $2" in
 		case $1 in
 		--head) head=$2 ;;
 		--title) title=$2 ;;
+		--body) printf '%s\n' "$2" > "$GH_STUB/body-$n" ;;
 		--body-file) cat > "$GH_STUB/body-$n" ;;
 		esac
 		shift
@@ -312,6 +319,14 @@ case "$1 $2" in
 		esac
 		shift
 	done ;;
+# Issues: titles in $GH_STUB/issues; list --search 'in:title "<title>"' counts that title
+"issue list")
+	while [ $# -gt 0 ]; do if [ "$1" = --search ]; then s=${2#in:title \"}; s=${s%\"}; fi; shift; done
+	touch "$GH_STUB/issues"
+	grep -cxF "$s" "$GH_STUB/issues" || true ;;
+"issue create")
+	while [ $# -gt 0 ]; do if [ "$1" = --title ]; then echo "$2" >> "$GH_STUB/issues"; fi; shift; done ;;
+"workflow run") ;;
 *) echo "gh stub: unexpected: $*" >&2; exit 2 ;;
 esac
 EOF
@@ -469,7 +484,7 @@ got=$(cd "$c" && "$o/ci/changed.sh" "$base" HEAD | tr '\n' ' ')
 [ "$got" = "a b e " ] || fail "ci/changed.sh: got '$got', want 'a b e '"
 ok "ci/changed.sh: a b e (subpackage resolved, deleted skipped)"
 
-# Part 5: repo.sh bump against the origin of Part 4, whose master has
+# Part 5: repo.sh bump (and ci/update-check.sh) against the origin of Part 4, whose master has
 # hello 1.3, hello-data 1.0, nobuild 1.0, later 2. Versions come from the stub xbps-src's
 # update-check; a stub xgensum writes checksum=sum-<version>, or fails for the packages listed
 # in $t/gh/gensum-fail; pull requests and issues live in the gh stub's files.
@@ -625,6 +640,20 @@ if grep -q '^pr \(create\|edit\)' "$t/gh/log"; then fail "--dry-run touched pull
 back
 ok "bump --dry-run: every package looked at, nothing changed"
 
+# 29. ci/update-check.sh in a clone: later gets update/later and a pull request; nobuild, whose
+# update file rewrites the version, an issue (once) instead of a broken version=
+rm -f "$STUB_LOG".update-*
+printf 'later-2 -> later-5\n' > "$STUB_LOG.update-later"
+printf 'nobuild-1.0.abc.amd64 -> nobuild-1.1.def.amd64\n' > "$STUB_LOG.update-nobuild"
+gitq clone -q "$t/origin.git" "$t/ci"
+for _run in 1 2; do # the second run must not open the issue again
+	(cd "$t/ci" && PATH="$t/bin:$PATH" ci/update-check.sh) > "$t/out" 2>&1 || { cat "$t/out"; fail "ci/update-check.sh"; }
+done
+rtpl update/later later | grep -qx 'version=5' || fail "update-check: update/later"
+if remote rev-parse -q --verify update/nobuild > /dev/null; then fail "update-check bumped nobuild"; fi
+[ "$(grep -cx 'nobuild: update to 1.1.def.amd64 needs a manual bump' "$t/gh/issues")" = 1 ] ||
+	{ cat "$t/gh/issues"; fail "update-check: no single manual bump issue for nobuild"; }
+ok "ci/update-check.sh: custom update file gets an issue, not a pull request"
 
 # 10. a client syncs over HTTP: signed repository, key fingerprint as repo.sh reports it
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')

@@ -3,8 +3,10 @@
 # branch update/<pkg> from origin/master with version bumped, revision=1 and the checksum
 # from xgensum, a pull request (unless one is open already) and a run of check.yml on it:
 # pull requests opened with GITHUB_TOKEN don't trigger pull_request workflows, dispatches do.
-# When the checksum can't be generated, an issue instead. Needs gh (GH_TOKEN, GH_REPO) and
-# a bootstrapped BUILD_DIR (ci/setup.sh), as the builder user in the Void container.
+# When the checksum can't be generated, or the package's update file rewrites the version
+# (update-check's old version isn't version=, e.g. spotify's <version>.<build id>.amd64), an
+# issue instead. Needs gh (GH_TOKEN, GH_REPO) and a bootstrapped BUILD_DIR (ci/setup.sh), as
+# the builder user in the Void container. ./repo.sh bump does the same locally.
 set -eu
 
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -18,6 +20,13 @@ open_count() { # <gh subcommand: pr|issue> <args>...: number of open matches
 	gh "$what" list --state open "$@" --json number --jq length
 }
 
+manual_issue() { # <pkg> <version> <body>: an issue saying it needs a manual bump, once
+	title="$1: update to $2 needs a manual bump"
+	if [ "$(open_count issue --search "in:title \"$title\"")" = 0 ]; then
+		gh issue create --title "$title" --body "$3"
+	fi
+}
+
 for d in srcpkgs/*; do
 	pkg=${d#srcpkgs/}
 	if [ -L "$d" ] || [ ! -f "$d/template" ]; then continue; fi
@@ -27,6 +36,14 @@ for d in srcpkgs/*; do
 	case $new in
 	*[!A-Za-z0-9._+]*) echo "$pkg: skipping odd version '$new'"; continue ;;
 	esac
+	old=$(printf '%s\n' "$out" | sed -n "s/^$pkg-\([^ ]*\) -> $pkg-.*/\1/p" | head -n 1)
+	cur=$(sed -n "s/^version=[\"']\{0,1\}\([^\"' #]*\).*/\1/p" "$d/template" | head -n 1)
+	if [ "$old" != "$cur" ]; then
+		echo "$pkg: update-check reports $old -> $new, but version=$cur: needs a manual bump"
+		manual_issue "$pkg" "$new" \
+			"\`xbps-src update-check\` reports $pkg $old -> $new, but the template has version=$cur: its \`update\` file rewrites the version, so the new one can't be written into version= as it is."
+		continue
+	fi
 	branch=update/$pkg
 	if [ "$(open_count pr --head "$branch")" != 0 ]; then
 		echo "$pkg: $new found, pull request for $branch already open"
@@ -43,11 +60,8 @@ for d in srcpkgs/*; do
 		gh workflow run check.yml --ref "$branch"
 	else
 		git checkout -q -- "srcpkgs/$pkg/template"
-		title="$pkg: update to $new needs a manual bump"
-		if [ "$(open_count issue --search "in:title \"$title\"")" = 0 ]; then
-			gh issue create --title "$title" --body \
-				"\`xbps-src update-check\` reports $pkg $new, but \`xgensum\` could not generate the checksum (changed distfiles URL or build style?)."
-		fi
+		manual_issue "$pkg" "$new" \
+			"\`xbps-src update-check\` reports $pkg $new, but \`xgensum\` could not generate the checksum (changed distfiles URL or build style?)."
 	fi
 	git checkout -q --detach origin/master
 done

@@ -142,7 +142,7 @@ Entirely local:
 |---|---|---|
 | `check.yml` | every pull request | shellcheck, `tests/test.sh`, `xlint` and a test build (x86_64, aarch64 cross) of the changed packages, unless the PR description or title contains `[skip ci]` (own branches only). Nothing is kept |
 | `build.yml` | push to `master` changing `srcpkgs/`, or by hand with a package list | builds the changed packages from exactly that commit, attests their provenance, keeps them as artifacts for 30 days |
-| `update-check.yml` | Mondays, or by hand | `xbps-src update-check` per package; a pull request `update/<pkg>` with the new version and checksum, or an issue when `xgensum` fails. `./repo.sh bump` does the same locally |
+| `update-check.yml` | Mondays, or by hand | `xbps-src update-check` per package; a pull request `update/<pkg>` with the new version and checksum, or an issue when `xgensum` fails or the package's `update` file rewrites the version (spotify). `./repo.sh bump` does the same locally |
 | `upstream-watch.yml` | Mondays, or by hand | one issue listing the packages here that void-packages now has (clients get those from the official repository) |
 
 Builds run in `ghcr.io/void-linux/void-glibc-full` as an unprivileged user, set up like
@@ -239,3 +239,5 @@ the build.
   commits made by hand left alone; another branch's pull request at the same version skipped,
   an older one named; a custom `update` file skipped and a failing `xgensum` reported while the
   rest goes on; `--dry-run` changes nothing; the checkout always ends where it started
+- `ci/update-check.sh`: a pull request for a plain update, an issue (once) for a custom
+  `update` file
