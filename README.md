@@ -54,7 +54,8 @@ Outside this repository (names from `config.sh`):
 | `PASS_ENTRY` | pass entry holding the RSA signing key (PEM). It is copied to `$XDG_RUNTIME_DIR` (tmpfs) only while signing |
 | `SITE_REMOTE` | Where the website goes; default: the directory above `REMOTE`, so the page is the web root and the repository is below it. Empty: no website |
 | `REPO_URL`, `SOURCE_URL` | The repository URL clients use and this repository on GitHub, as shown on the website |
-| `GH`, `GH_REPO` | The gh CLI and `owner/name` on GitHub (default: from `SOURCE_URL`), for `release` |
+| `GH`, `GH_REPO` | The gh CLI and `owner/name` on GitHub (default: from `SOURCE_URL`), for `release` and `bump` |
+| `BUMP_PREFIX` | Branch prefix of `bump`'s pull requests, default `fr/` (`update/` would share the bot's branches) |
 
 ## One-time setup
 
@@ -70,11 +71,39 @@ Through GitHub (CI builds, you sign and publish):
 
 ```sh
 # pull request with srcpkgs/witr/template -> CI lints, tests, test-builds; merge it
+./repo.sh bump foo             # version update: branch, commit, pull request (see below)
 ./repo.sh pending              # what master has that the repository doesn't, and its CI run
 ./repo.sh release --pending    # all of that: verify, sign, upload once
 ./repo.sh release              # newest CI build on master: verify, sign, upload
 ./repo.sh release <commit>     # the CI build of a given commit on master
 ```
+
+**Version updates** with `./repo.sh bump`: what the update-check workflow does, from your
+checkout and for the packages you name (none: every package):
+
+```sh
+./repo.sh bump --dry-run          # what would be bumped, nothing changed
+./repo.sh bump solidcraft gridcraft   # versions from xbps-src update-check
+./repo.sh bump netbird=0.84.0     # a given version
+./repo.sh bump --build solidcraft # build for ARCHS first; the PR gets [skip ci]
+./repo.sh bump --draft pdfcraft   # open the pull request as a draft
+```
+
+Per package: `version=` and `revision=1` and the checksum (`xgensum`) on top of `origin/master`,
+committed as `<pkg>: update to <version>.`, force-pushed to `BUMP_PREFIX<pkg>` (default
+`fr/<pkg>`) and a pull request titled `<pkg>: update to <version>` with the pull request template
+as description (tested: NO). Then a summary; the exit status is 1 if a package failed.
+
+- Tracked files must be clean. It works on a detached HEAD, makes no local branches and returns to
+  the branch you were on.
+- An open pull request of that branch is updated (rebuilt, retitled) instead of a new one; its
+  `[skip ci]` marker follows `--build`.
+- Skipped: a package whose version an open pull request (any branch, e.g. the bot's
+  `update/<pkg>`) already proposes; an older one there is named so you can close it. Also a
+  branch with commits besides the bump (work by hand is never overwritten), a version that isn't
+  newer, and in update-check mode an `update` file that rewrites the version (spotify): bump
+  those by hand.
+- `xgensum` or `--build` failing drops that package's change; the others go on.
 
 Entirely local:
 
@@ -113,7 +142,7 @@ Entirely local:
 |---|---|---|
 | `check.yml` | every pull request | shellcheck, `tests/test.sh`, `xlint` and a test build (x86_64, aarch64 cross) of the changed packages, unless the PR description or title contains `[skip ci]` (own branches only). Nothing is kept |
 | `build.yml` | push to `master` changing `srcpkgs/`, or by hand with a package list | builds the changed packages from exactly that commit, attests their provenance, keeps them as artifacts for 30 days |
-| `update-check.yml` | Mondays, or by hand | `xbps-src update-check` per package; a pull request `update/<pkg>` with the new version and checksum, or an issue when `xgensum` fails |
+| `update-check.yml` | Mondays, or by hand | `xbps-src update-check` per package; a pull request `update/<pkg>` with the new version and checksum, or an issue when `xgensum` fails. `./repo.sh bump` does the same locally |
 | `upstream-watch.yml` | Mondays, or by hand | one issue listing the packages here that void-packages now has (clients get those from the official repository) |
 
 Builds run in `ghcr.io/void-linux/void-glibc-full` as an unprivileged user, set up like
@@ -204,3 +233,9 @@ the build.
   commit and GitHub-hosted runner
 - `ci/changed.sh`: changed packages between two commits, subpackage changes counted for the
   source package, deleted packages skipped
+- `bump` against a local origin with stub update-check, `xgensum` and `gh`: a dirty checkout
+  refused; one bump commit per branch, pull request with the template; an already proposed
+  version skipped; an open pull request rebuilt and retitled (`--build`: built, `[skip ci]`);
+  commits made by hand left alone; another branch's pull request at the same version skipped,
+  an older one named; a custom `update` file skipped and a failing `xgensum` reported while the
+  rest goes on; `--dry-run` changes nothing; the checkout always ends where it started

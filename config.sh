@@ -34,5 +34,8 @@ SOURCE_URL=${SOURCE_URL:-https://github.com/fofrweb/xbps-packages}  # this repos
 GH=${GH:-gh}
 GH_REPO=${GH_REPO:-${SOURCE_URL#https://github.com/}}               # owner/name on GitHub
 
+# repo.sh bump: each package's pull request comes from the branch <prefix><pkg>
+BUMP_PREFIX=${BUMP_PREFIX:-fr/}
+
 # Serialises everything that rewrites or builds in the worktree (hostdir is gitignored there)
 BUILD_LOCK=$BUILD_DIR/hostdir/.xbps-fofrweb.lock

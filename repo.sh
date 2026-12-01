@@ -17,6 +17,11 @@
 #   release --pending      the same for everything pending lists, each from its CI run
 #   pending                list packages whose version on origin/master the repository lacks,
 #                          and the CI run that built them (reads indexes only, downloads none)
+#   bump [--build] [--draft] [--dry-run] [<pkg>[=<version>]...]
+#                          what the update-check workflow does, for these packages (default:
+#                          all): the version given or found by xbps-src update-check, revision 1
+#                          and checksum on branch BUMP_PREFIX<pkg> from origin/master, pushed,
+#                          with a pull request; --build builds first and skips the PR's CI build
 #   remove <name>...       drop packages (binary package names) from the repository, upload
 #   pull                   refresh the local copy of the published repository
 #   list                   show what the repository holds, per arch
@@ -35,10 +40,17 @@ key=
 tmpkey=
 sitedir=
 dldir=
+bump_orig=
 cleanup() {
 	if [ -n "$tmpkey" ]; then rm -f "$tmpkey"; fi
 	if [ -n "$sitedir" ]; then rm -rf "$sitedir"; fi
 	if [ -n "$dldir" ]; then rm -rf "$dldir"; fi
+	# bump moved this checkout, whose tracked files were clean then: drop only its own edits
+	if [ -n "$bump_orig" ]; then
+		git -C "$here" reset -q --hard || true
+		git -C "$here" checkout -q "$bump_orig" ||
+			printf '%s: could not return to %s\n' "${0##*/}" "$bump_orig" >&2
+	fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -518,6 +530,203 @@ cmd_release() {
 	index_sign_push
 }
 
+# A new pull request's description: .github/pull_request_template.md, tested: NO, and with $1
+# set the [skip ci] marker (check.yml then skips the test build)
+pr_body() {
+	tpl=$here/.github/pull_request_template.md
+	if [ -f "$tpl" ]; then
+		sed 's/\*\*YES\*\*|\*\*briefly\*\*|\*\*NO\*\*/**NO**/' "$tpl"
+	else
+		printf '#### Testing the changes\n- I tested the changes in this PR: **NO**\n'
+	fi
+	if [ -n "$1" ]; then printf '\n[skip ci]\n'; fi
+}
+
+# The [skip ci] marker in an open pull request's description: added ($2 = 1) or removed ($2
+# empty). Before a push: check.yml reads the description when a run starts, not later
+pr_marker() {
+	body=$("$GH" pr view "$1" -R "$GH_REPO" --json body --jq .body)
+	case $body in *'[skip ci]'* | *'[ci skip]'*) has=1 ;; *) has= ;; esac
+	if [ "$has" = "$2" ]; then return 0; fi
+	if [ -n "$2" ]; then
+		printf '%s\n\n[skip ci]\n' "$body"
+	else
+		printf '%s\n' "$body" | sed -e 's/\[skip ci\]//g' -e 's/\[ci skip\]//g'
+	fi | "$GH" pr edit "$1" -R "$GH_REPO" --body-file - > /dev/null
+}
+
+bump_summary=
+bump_report() { # <pkg> <outcome>: a line of the summary bump ends with
+	bump_summary="$bump_summary$1: $2
+"
+	printf '%s: %s\n' "$1" "$2"
+}
+
+# What the update-check workflow (ci/update-check.sh) does, for the packages given (default:
+# every package on origin/master): the new version (pkg=<version>, or the newest that
+# ./xbps-src update-check reports), revision=1 and the checksum from xgensum, committed as
+# "<pkg>: update to <version>." on origin/master and pushed to BUMP_PREFIX<pkg>, with a pull
+# request. Packages are skipped when another open pull request already proposes that version,
+# when their branch has commits besides a bump (work done by hand), and in update-check mode
+# when its old version isn't the template's version= (an update file that rewrites it, e.g.
+# spotify's build id). An open pull request of the branch is updated instead of a new one.
+# Works on a detached HEAD in this checkout (tracked files must be clean), makes no local
+# branches and returns to the original branch on exit.
+cmd_bump() {
+	build='' draft='' dry=''
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--build) build=1 ;;
+		--draft) draft=1 ;;
+		--dry-run) dry=1 ;;
+		--) shift; break ;;
+		-*) die "usage: bump [--build] [--draft] [--dry-run] [<pkg>[=<version>]...]" ;;
+		*) break ;;
+		esac
+		shift
+	done
+	need_build_dir
+	cd "$here"
+	git diff --quiet HEAD -- || die "tracked files have uncommitted changes: commit or stash them first"
+	orig=$(git symbolic-ref -q --short HEAD || git rev-parse HEAD)
+	git fetch -q --prune origin
+	bump_orig=$orig
+	git checkout -q --detach origin/master
+	if [ $# -eq 0 ]; then
+		# shellcheck disable=SC2046 # package names contain no whitespace
+		set -- $(master_pkgs)
+		[ $# -gt 0 ] || die "no packages on origin/master"
+	fi
+	for arg; do
+		pkg=${arg%%=*}
+		git cat-file -e "origin/master:srcpkgs/$pkg/template" 2>/dev/null ||
+			die "$pkg: no srcpkgs/$pkg/template on origin/master (give source packages, not subpackages)"
+		case $arg in
+		*=*) case ${arg#*=} in '' | *[!A-Za-z0-9._+]*) die "$arg: not a valid version" ;; esac ;;
+		esac
+	done
+	prs=$("$GH" pr list -R "$GH_REPO" --state open --limit 200 --json number,headRefName,title \
+		--jq '.[] | "\(.number) \(.headRefName) \(.title)"')
+	failed=''
+	for arg; do
+		pkg=${arg%%=*}
+		cur=$(master_var "$pkg" version)
+		case $cur in '' | *'$'*)
+			bump_report "$pkg" "skipped: version= on origin/master is not a literal"
+			continue ;;
+		esac
+		case $arg in
+		*=*) new=${arg#*=} ;;
+		*)
+			out=$("$here/xbps-src" update-check "$pkg" 2>/dev/null || true)
+			new=$(printf '%s\n' "$out" | sed -n "s/^$pkg-[^ ]* -> $pkg-//p" | sort -V | tail -n 1)
+			old=$(printf '%s\n' "$out" | sed -n "s/^$pkg-\([^ ]*\) -> $pkg-.*/\1/p" | head -n 1)
+			if [ -z "$new" ]; then
+				bump_report "$pkg" "up to date ($cur)"
+				continue
+			fi
+			if [ "$old" != "$cur" ]; then
+				bump_report "$pkg" "skipped: update-check reports $old -> $new but version=$cur (custom update file): bump by hand, or $pkg=<version> if only version= changes"
+				continue
+			fi
+			case $new in *[!A-Za-z0-9._+]*)
+				bump_report "$pkg" "skipped: odd version '$new'"
+				continue ;;
+			esac ;;
+		esac
+		rc=0
+		xbps-uhelper cmpver "$new" "$cur" || rc=$?
+		if [ "$rc" != 1 ]; then
+			bump_report "$pkg" "skipped: $new is not newer than $cur"
+			continue
+		fi
+
+		br=$BUMP_PREFIX$pkg
+		title="$pkg: update to $new"
+		# open pull requests: the branch's own, others proposing this package's update
+		mine='' dup='' older=''
+		while read -r num head t; do
+			[ -n "$num" ] || continue
+			if [ "$head" = "$br" ]; then mine=$num; fi
+			case $t in "$pkg: update to "*) ;; *) continue ;; esac
+			v=${t#"$pkg: update to "}
+			case $v in '' | *' '*) continue ;; esac
+			if [ "$v" = "$new" ]; then
+				dup="#$num ($head)"
+			elif [ "$head" != "$br" ]; then
+				older="$older #$num"
+			fi
+		done <<-EOF
+			$prs
+		EOF
+		if [ -n "$dup" ]; then
+			bump_report "$pkg" "skipped: $dup already proposes $new"
+			continue
+		fi
+		# the branch: rewritten only if it holds nothing but a bump (or only merged commits)
+		lease=''
+		if rb=$(git rev-parse -q --verify "refs/remotes/origin/$br"); then
+			ahead=$(git cherry origin/master "$rb" | grep -c '^+' || true)
+			subj=$(git log -1 --format=%s "$rb")
+			case $ahead:$subj in
+			0:* | "1:$pkg: update to "*.) lease=$rb ;;
+			*)
+				bump_report "$pkg" "skipped: origin/$br has commits besides a bump, left alone"
+				continue ;;
+			esac
+		fi
+		if [ -n "$mine" ]; then what="update #$mine"; else what="new pull request"; fi
+		closing=${older:+, the older$older can be closed}
+		if [ -n "$dry" ]; then
+			bump_report "$pkg" "would bump $cur -> $new on $br ($what)$closing"
+			continue
+		fi
+
+		msg "$pkg: $cur -> $new on $br"
+		git checkout -q --detach origin/master
+		sed -i -e "s/^version=.*/version=$new/" -e 's/^revision=.*/revision=1/' "srcpkgs/$pkg/template"
+		if ! xgensum -i "$pkg"; then
+			git reset -q --hard
+			bump_report "$pkg" "FAILED: xgensum could not make the checksum for $new"
+			failed=1
+			continue
+		fi
+		# a separate process: set -e doesn't hold inside a function called as a condition
+		if [ -n "$build" ] && ! "$here/repo.sh" build "$pkg"; then
+			git reset -q --hard
+			bump_report "$pkg" "FAILED: build of $new"
+			failed=1
+			continue
+		fi
+		git commit -q -m "$pkg: update to $new." -- "srcpkgs/$pkg"
+		if [ -n "$mine" ]; then pr_marker "$mine" "$build"; fi
+		# an empty lease: the branch must not exist yet; so nothing pushed since is overwritten
+		if ! git push -q --force-with-lease="refs/heads/$br:$lease" origin "HEAD:refs/heads/$br"; then
+			bump_report "$pkg" "FAILED: push to $br (changed since the check?)"
+			failed=1
+			continue
+		fi
+		if [ -n "$mine" ]; then
+			if "$GH" pr edit "$mine" -R "$GH_REPO" --title "$title" > /dev/null; then
+				bump_report "$pkg" "updated #$mine to $new$closing"
+			else
+				bump_report "$pkg" "FAILED: pushed $new, but could not retitle #$mine"
+				failed=1
+			fi
+		elif url=$(pr_body "$build" | "$GH" pr create -R "$GH_REPO" --base master --head "$br" \
+			--title "$title" --body-file - ${draft:+--draft}); then
+			bump_report "$pkg" "opened $url$closing"
+		else
+			bump_report "$pkg" "FAILED: pushed $br, but could not open the pull request"
+			failed=1
+		fi
+	done
+	printf '\n'
+	msg "summary"
+	printf '%s' "$bump_summary"
+	[ -z "$failed" ] || exit 1
+}
+
 cmd_remove() {
 	[ $# -gt 0 ] || die "usage: remove <name>..."
 	need_remote
@@ -570,7 +779,7 @@ fi
 command=$1
 shift
 case $command in
-setup | update | import | build | publish | release | pending | remove | pull | list | site | keygen | fingerprint)
+setup | update | import | build | publish | release | pending | bump | remove | pull | list | site | keygen | fingerprint)
 	"cmd_$command" "$@" ;;
 *) die "unknown command: $command (run without arguments for help)" ;;
 esac

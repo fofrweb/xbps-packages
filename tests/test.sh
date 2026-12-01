@@ -8,6 +8,8 @@
 # Part 3: the website, generated on publish/remove beside the repository directory.
 # Part 4: repo.sh release with a stub gh (CI run lookup, artifact download, attestation
 # verification) and ci/changed.sh on a git fixture.
+# Part 5: repo.sh bump against a local origin, with stub update-check, xgensum and gh (pull
+# requests).
 # Needs xbps, xtools, git, openssl, ssh-keygen (openssh), rsync, python3 (3.14+). Touches neither pass, the server
 # nor GitHub.
 set -eu
@@ -57,7 +59,8 @@ printf 'libc.so.6 glibc-2.41_1\n' > "$b/common/shlibs"
 mkdir -p "$b/etc"
 echo XBPS_CHROOT_CMD=uchroot > "$b/etc/conf" # a worktree setting the shim must keep
 # Stub xbps-src: logs "<dir>|<args>"; show-avail says a package is unavailable for an arch
-# when "<arch> <pkg>" is a line of $STUB_LOG.unavail
+# when "<arch> <pkg>" is a line of $STUB_LOG.unavail; update-check <pkg> prints
+# $STUB_LOG.update-<pkg> ("<pkg>-<old> -> <pkg>-<new>" lines) if there is one
 cat > "$b/xbps-src" <<'EOF'
 #!/bin/sh
 printf '%s|%s\n' "$PWD" "$*" >> "$STUB_LOG"
@@ -66,6 +69,7 @@ if [ "$1" = -a ]; then arch=$2; shift 2; fi
 if [ "$1" = show-avail ]; then
 	if grep -qx "$arch $2" "$STUB_LOG.unavail" 2>/dev/null; then exit 1; fi
 fi
+if [ "$1" = update-check ] && [ -f "$STUB_LOG.update-$2" ]; then cat "$STUB_LOG.update-$2"; fi
 exit 0
 EOF
 chmod +x "$b/xbps-src"
@@ -278,6 +282,36 @@ case "$1 $2" in
 "api "*) # repos/<repo>/actions/runs/<id>/artifacts: the number of unexpired artifacts
 	id=${2%/artifacts}
 	if [ -f "$GH_STUB/expired-${id##*/}" ]; then echo 0; else echo 2; fi ;;
+# Pull requests (Part 5): open ones are lines "<number> <branch> <title>" of $GH_STUB/prs, with
+# the description in $GH_STUB/body-<number>; created ones get 100, 101, ...
+"pr list")
+	touch "$GH_STUB/prs"
+	cat "$GH_STUB/prs" ;;
+"pr create")
+	n=$(cat "$GH_STUB/next-pr" 2>/dev/null || echo 100)
+	echo $((n + 1)) > "$GH_STUB/next-pr"
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--head) head=$2 ;;
+		--title) title=$2 ;;
+		--body-file) cat > "$GH_STUB/body-$n" ;;
+		esac
+		shift
+	done
+	echo "$n $head $title" >> "$GH_STUB/prs"
+	echo "https://github.com/test/repo/pull/$n" ;;
+"pr view") cat "$GH_STUB/body-$3" ;;
+"pr edit")
+	n=$3
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--title)
+			awk -v n="$n" -v t="$2" '$1 == n { $0 = $1 " " $2 " " t } { print }' "$GH_STUB/prs" > "$GH_STUB/prs.new"
+			mv "$GH_STUB/prs.new" "$GH_STUB/prs" ;;
+		--body-file) cat > "$GH_STUB/body-$n" ;;
+		esac
+		shift
+	done ;;
 *) echo "gh stub: unexpected: $*" >&2; exit 2 ;;
 esac
 EOF
@@ -434,6 +468,163 @@ gitq -C "$c" commit -q -m change
 got=$(cd "$c" && "$o/ci/changed.sh" "$base" HEAD | tr '\n' ' ')
 [ "$got" = "a b e " ] || fail "ci/changed.sh: got '$got', want 'a b e '"
 ok "ci/changed.sh: a b e (subpackage resolved, deleted skipped)"
+
+# Part 5: repo.sh bump against the origin of Part 4, whose master has
+# hello 1.3, hello-data 1.0, nobuild 1.0, later 2. Versions come from the stub xbps-src's
+# update-check; a stub xgensum writes checksum=sum-<version>, or fails for the packages listed
+# in $t/gh/gensum-fail; pull requests and issues live in the gh stub's files.
+cat > "$t/bin/xgensum" <<'EOF'
+#!/bin/sh
+printf 'xgensum %s\n' "$*" >> "$GH_STUB/log"
+if grep -qx "$2" "$GH_STUB/gensum-fail" 2>/dev/null; then echo "xgensum stub: fetch failed" >&2; exit 1; fi
+f=srcpkgs/$2/template
+v=$(sed -n 's/^version=//p' "$f")
+if grep -q '^checksum=' "$f"; then sed -i "s/^checksum=.*/checksum=sum-$v/" "$f"; else echo "checksum=sum-$v" >> "$f"; fi
+EOF
+chmod +x "$t/bin/xgensum"
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
+export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
+mkdir -p "$o/.github"
+cp "$here/.github/pull_request_template.md" "$o/.github/"
+gitq -C "$o" add .github
+gitq -C "$o" commit -q -m 'pull request template'
+gitq -C "$o" push -q origin HEAD:refs/heads/master
+start=$(git -C "$o" symbolic-ref --short HEAD)
+start_sha=$(git -C "$o" rev-parse HEAD)
+: > "$t/gh/log"
+: > "$t/gh/prs"
+bump() { PATH="$t/bin:$PATH" "$o/repo.sh" bump "$@" > "$t/out" 2>&1; }
+bump_ok() { bump "$@" || { cat "$t/out"; fail "repo.sh bump $*"; }; }
+says() { grep -qF -- "$1" "$t/out" || { cat "$t/out"; fail "bump output lacks: $1"; }; }
+remote() { git -C "$t/origin.git" "$@"; }
+rtpl() { remote show "refs/heads/$1:srcpkgs/$2/template"; } # <branch> <pkg>
+back() { # the checkout is where it was, tracked files untouched, no local bump branches
+	[ "$(git -C "$o" symbolic-ref -q --short HEAD)" = "$start" ] || fail "bump left the checkout off $start"
+	[ "$(git -C "$o" rev-parse HEAD)" = "$start_sha" ] || fail "bump moved $start"
+	git -C "$o" diff --quiet HEAD || { git -C "$o" status --short; fail "bump left changes behind"; }
+	[ -z "$(git -C "$o" for-each-ref refs/heads/fr/)" ] || fail "bump made local branches"
+}
+
+# 21. uncommitted changes to tracked files: refused before anything else
+echo '# local edit' >> "$o/srcpkgs/hello/template"
+if bump hello; then cat "$t/out"; fail "bump ran with uncommitted changes"; fi
+says 'uncommitted changes'
+git -C "$o" checkout -q -- srcpkgs/hello
+back
+ok "bump: refused with uncommitted changes"
+
+# 22. hello from update-check (newest of its lines), later=3 as given, hello-data up to date:
+# one commit "<pkg>: update to <v>." on fr/<pkg> from master, revision 1, checksum, a pull
+# request with the template's description (tested: NO, no [skip ci]); checkout as it was
+printf 'hello-1.3 -> hello-1.10\nhello-1.3 -> hello-2.0\n' > "$STUB_LOG.update-hello"
+bump_ok hello hello-data later=3
+[ "$(remote log --format=%s master..fr/hello)" = 'hello: update to 2.0.' ] ||
+	{ remote log --oneline master..fr/hello; fail "fr/hello is not one bump commit"; }
+rtpl fr/hello hello | grep -qx 'version=2.0' || fail "fr/hello: version"
+rtpl fr/hello hello | grep -qx 'revision=1' || fail "fr/hello: revision"
+rtpl fr/hello hello | grep -qx 'checksum=sum-2.0' || fail "fr/hello: checksum"
+rtpl fr/later later | grep -qx 'version=3' || fail "fr/later: given version"
+if remote rev-parse -q --verify fr/hello-data > /dev/null; then fail "up-to-date hello-data pushed"; fi
+grep -qx '100 fr/hello hello: update to 2.0' "$t/gh/prs" || { cat "$t/gh/prs"; fail "no pull request for hello"; }
+grep -q -- 'pr create .*--base master --head fr/hello' "$t/gh/log" || { cat "$t/gh/log"; fail "pr create args"; }
+if grep -q -- '--draft' "$t/gh/log"; then fail "draft without --draft"; fi
+grep -qF 'I tested the changes in this PR: **NO**' "$t/gh/body-100" || { cat "$t/gh/body-100"; fail "body: tested NO"; }
+if grep -qF '[skip ci]' "$t/gh/body-100"; then fail "[skip ci] without --build"; fi
+says 'hello-data: up to date (1.0)'
+says 'hello: opened https://github.com/test/repo/pull/100'
+back
+ok "bump: update-check and given version, one commit per branch, pull requests opened"
+
+# 23. again: the open pull request already proposes 2.0, nothing pushed
+tip=$(remote rev-parse fr/hello)
+: > "$t/gh/log"
+bump_ok hello
+says 'hello: skipped: #100 (fr/hello) already proposes 2.0'
+[ "$(remote rev-parse fr/hello)" = "$tip" ] || fail "fr/hello pushed again"
+if grep -q '^pr \(create\|edit\)' "$t/gh/log"; then fail "pull request touched"; fi
+ok "bump: version already proposed, skipped"
+
+# 24. a newer version with --build: built first, the branch rebuilt from master, its pull
+# request retitled and its description given [skip ci] (before the push), no new one
+printf 'hello-1.3 -> hello-2.1\n' > "$STUB_LOG.update-hello"
+: > "$t/gh/log"
+: > "$STUB_LOG"
+bump_ok --build hello
+grep -qx "$b|pkg hello" "$STUB_LOG" || { cat "$STUB_LOG"; fail "--build: hello not built"; }
+[ "$(remote log --format=%s master..fr/hello)" = 'hello: update to 2.1.' ] || fail "fr/hello not rebuilt as one commit"
+grep -qx '100 fr/hello hello: update to 2.1' "$t/gh/prs" || { cat "$t/gh/prs"; fail "#100 not retitled"; }
+grep -qF '[skip ci]' "$t/gh/body-100" || fail "--build: no [skip ci] in #100"
+if grep -q '^pr create' "$t/gh/log"; then fail "second pull request for fr/hello"; fi
+says 'hello: updated #100 to 2.1'
+back
+ok "bump --build: built, branch rebuilt, pull request retitled with [skip ci]"
+
+# 25. commits made by hand on the branch are never overwritten
+gitq clone -q -b fr/hello "$t/origin.git" "$t/clone"
+mkdir -p "$t/clone/srcpkgs/hello/patches"
+echo fix > "$t/clone/srcpkgs/hello/patches/fix.patch"
+gitq -C "$t/clone" add -A
+gitq -C "$t/clone" commit -q -m 'hello: fix the build'
+gitq -C "$t/clone" push -q origin HEAD:refs/heads/fr/hello
+tip=$(remote rev-parse fr/hello)
+printf 'hello-1.3 -> hello-2.2\n' > "$STUB_LOG.update-hello"
+bump_ok hello
+says 'hello: skipped: origin/fr/hello has commits besides a bump'
+[ "$(remote rev-parse fr/hello)" = "$tip" ] || fail "hand-made commit overwritten"
+back
+ok "bump: branch with commits made by hand left alone"
+
+# 26. another branch's open pull request (the update-check bot's) with the same version:
+# skipped; with an older one: bumped as a draft, the older one named
+echo '900 update/hello-data hello-data: update to 1.1' >> "$t/gh/prs"
+printf 'hello-data-1.0 -> hello-data-1.1\n' > "$STUB_LOG.update-hello-data"
+bump_ok hello-data
+says 'hello-data: skipped: #900 (update/hello-data) already proposes 1.1'
+if remote rev-parse -q --verify fr/hello-data > /dev/null; then fail "duplicate of #900 pushed"; fi
+printf 'hello-data-1.0 -> hello-data-1.2\n' > "$STUB_LOG.update-hello-data"
+: > "$t/gh/log"
+bump_ok --draft hello-data
+rtpl fr/hello-data hello-data | grep -qx 'version=1.2' || fail "fr/hello-data: version"
+grep -q -- 'pr create .*--head fr/hello-data .*--draft' "$t/gh/log" || { cat "$t/gh/log"; fail "not a draft"; }
+says 'hello-data: opened https://github.com/test/repo/pull/102, the older #900 can be closed'
+back
+ok "bump: same version proposed elsewhere skipped, older one named, --draft"
+
+# 27. one package failing doesn't stop the others; exit 1: an update file that rewrites the
+# version (spotify) is skipped, xgensum failing leaves the branch as it was; hello-data=1.3
+# without --build updates #102 (and would drop a [skip ci] marker)
+printf 'nobuild-1.0.abc.amd64 -> nobuild-1.1.def.amd64\n' > "$STUB_LOG.update-nobuild"
+echo later > "$t/gh/gensum-fail"
+printf '\n[skip ci]\n' >> "$t/gh/body-102"
+later_tip=$(remote rev-parse fr/later)
+if bump nobuild later=4 hello-data=1.3; then cat "$t/out"; fail "bump succeeded despite xgensum failing"; fi
+says 'nobuild: skipped: update-check reports 1.0.abc.amd64 -> 1.1.def.amd64 but version=1.0 (custom update file)'
+says 'later: FAILED: xgensum could not make the checksum for 4'
+says 'hello-data: updated #102 to 1.3'
+[ "$(remote rev-parse fr/later)" = "$later_tip" ] || fail "fr/later changed though xgensum failed"
+if remote rev-parse -q --verify fr/nobuild > /dev/null; then fail "nobuild bumped"; fi
+rtpl fr/hello-data hello-data | grep -qx 'version=1.3' || fail "fr/hello-data not at 1.3"
+if grep -qF '[skip ci]' "$t/gh/body-102"; then fail "[skip ci] kept without --build"; fi
+back
+ok "bump: custom update file skipped, xgensum failure reported, the rest done"
+
+# 28. --dry-run, without names (every package on master): nothing pushed or opened
+: > "$t/gh/gensum-fail"
+printf 'hello-data-1.0 -> hello-data-1.4\n' > "$STUB_LOG.update-hello-data"
+refs=$(remote for-each-ref)
+: > "$t/gh/log"
+bump_ok --dry-run
+says 'hello-data: would bump 1.0 -> 1.4 on fr/hello-data (update #102), the older #900 can be closed'
+says 'hello: skipped: origin/fr/hello has commits besides a bump'
+says 'later: up to date (2)'
+says 'nobuild: skipped: update-check reports'
+bump_ok --dry-run later=1
+says 'later: skipped: 1 is not newer than 2'
+[ "$(remote for-each-ref)" = "$refs" ] || fail "--dry-run pushed"
+if grep -q '^pr \(create\|edit\)' "$t/gh/log"; then fail "--dry-run touched pull requests"; fi
+back
+ok "bump --dry-run: every package looked at, nothing changed"
+
 
 # 10. a client syncs over HTTP: signed repository, key fingerprint as repo.sh reports it
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
