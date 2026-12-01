@@ -11,7 +11,7 @@ go_ldflags="-X 'github.com/netbirdio/netbird/version.version=${version}_${revisi
 make_check_target="$go_package"
 hostmakedepends="pkg-config"
 short_desc="WireGuard-based overlay with SSO, MFA and granular access controls"
-maintainer="oreo6391 <oreo6391@gmail.com>"
+maintainer="Filip Rojek <filip@filiprojek.cz>"
 license="BSD-3-Clause, AGPL-3.0-only"
 homepage="https://netbird.io/"
 changelog="https://github.com/netbirdio/netbird/releases"

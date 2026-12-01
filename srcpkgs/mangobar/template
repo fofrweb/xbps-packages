@@ -8,7 +8,7 @@ makedepends="basu-devel cJSON-devel eudev-libudev-devel fcft-devel gdk-pixbuf-de
  libxkbcommon-devel libxml2-devel pango-devel pulseaudio-devel wayland-devel
  wayland-protocols $(vopt_if elogind elogind-devel)"
 short_desc="Simple bar for wayland compositors"
-maintainer="dogknowsnx <dogknowsnx@tutamail.com>"
+maintainer="Filip Rojek <filip@filiprojek.cz>"
 license="GPL-3.0-or-later"
 homepage="https://github.com/mangowm/mangobar"
 changelog="https://github.com/mangowm/mangobar/releases"
