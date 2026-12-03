@@ -1,6 +1,6 @@
 # Template file for 'solidcraft'
 pkgname=solidcraft
-version=0.53.0
+version=0.54.1
 revision=1
 archs="x86_64* aarch64*"
 build_style=cargo
@@ -16,7 +16,7 @@ license="(MIT OR Apache-2.0) AND custom:SolidCraft-Brand"
 homepage="https://solidcraft.io"
 changelog="https://github.com/tangency-labs/solidcraft/releases"
 distfiles="https://github.com/tangency-labs/solidcraft/archive/refs/tags/v${version}.tar.gz"
-checksum=715ee0eb72e871be55b0649899a17109ba782a4f4ff9d2ee716f199e7b0e44e3
+checksum=3984faf4176a0b630df82b848563bb6b1d9cd76e112a6fafbbefe88fd4673d05
 # ~20 tests fail upstream too (tests/KNOWN_FAILING_TESTS) and the suite expects
 # cargo nextest with its filter; plain cargo test also runs the slow tests
 make_check=no
