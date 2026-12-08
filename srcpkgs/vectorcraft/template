@@ -1,0 +1,54 @@
+# Template file for 'vectorcraft'
+pkgname=vectorcraft
+version=0.25.2
+revision=1
+archs="x86_64* aarch64*" # aws-lc
+build_style=cargo
+make_build_args="-p vectorcraft -p vectorcraft-cli"
+# The UI tests (vectorcraft-ui-egui) render snapshots through wgpu and need a GPU;
+# vectorcraft-web and vectorcraft-plugin-worker are wasm32 only, vectorcraft-thumbnail-handler
+# is a Windows Explorer extension
+make_check_args="--workspace --exclude vectorcraft-ui-egui --exclude vectorcraft-web
+ --exclude vectorcraft-plugin-worker --exclude vectorcraft-thumbnail-handler --exclude xtask"
+hostmakedepends="pkg-config"
+# Windowing (X11/Wayland, xkbcommon), the GPU (Vulkan, EGL/GL) and fontconfig (system fonts)
+# are loaded at run time
+depends="libX11 libXcursor libXi libxkbcommon libxkbcommon-x11 wayland
+ vulkan-loader libglvnd fontconfig hicolor-icon-theme"
+short_desc="Vector illustration application built in pure Rust"
+maintainer="Filip Rojek <filip@filiprojek.cz>"
+license="MIT OR Apache-2.0"
+homepage="https://getartcraft.com/apps/vectorcraft"
+changelog="https://github.com/storytold/vectorcraft/releases"
+distfiles="https://github.com/storytold/vectorcraft/archive/refs/tags/v${version}.tar.gz"
+checksum=058613ea676a1c231dff060f94641caaf0d042fc6e176124f141e55da07abe72
+
+do_install() {
+	local _appid=ai.storyteller.vectorcraft
+
+	vbin target/${RUST_TARGET}/release/vectorcraft
+	vbin target/${RUST_TARGET}/release/vectorcraft-cli
+
+	vinstall packaging/linux/${_appid}.desktop 644 usr/share/applications
+	vinstall packaging/linux/${_appid}.mime.xml 644 usr/share/mime/packages ${_appid}.xml
+	# File managers' thumbnails of .vectorcraft documents and templates, by vectorcraft-cli
+	vinstall packaging/linux/${_appid}.thumbnailer 644 usr/share/thumbnailers
+	sed -e "s/@VERSION@/${version}/g" \
+		-e "s/@DATE@/$(date -u -d @${SOURCE_DATE_EPOCH:-0} +%F)/g" \
+		packaging/linux/${_appid}.metainfo.xml.in > ${_appid}.metainfo.xml
+	vinstall ${_appid}.metainfo.xml 644 usr/share/metainfo
+
+	vmkdir usr/share/icons
+	vcopy assets/app-icon/hicolor usr/share/icons
+
+	vdoc README.md
+	vdoc ATTRIBUTION.md
+	vdoc ASSETS.md
+	vlicense LICENSE-MIT
+	vlicense NOTICE
+	# The interface icons and fonts compiled in (Lucide; Inter, JetBrains Mono, Source Sans/Serif)
+	vlicense assets/icons/LICENSE-lucide.txt
+	vcopy "assets/fonts/OFL-*.txt" usr/share/licenses/${pkgname}
+	# Third-party code and data compiled in (the JPEG encoder, the PDF backend and its assets)
+	vcopy "licenses/*" usr/share/licenses/${pkgname}
+}
